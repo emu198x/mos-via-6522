@@ -931,8 +931,9 @@ mod tests {
 
     /// From a T1C-H write of N to the interrupt flag is N + 2 cycles: one to
     /// load, N to count down to zero, one for the zero to reach the flag
-    /// (`reference/by-topic/via-6522/via-6522-reference.md`, Timer 1 timing
-    /// detail). The counter reads N, N-1, ..., 0, then $FFFF as the flag sets.
+    /// (MCS6522 Versatile Interface Adapter Preliminary Data Sheet, MOS
+    /// Technology, November 1977, Timer 1; the exact count is derived, and agrees
+    /// with VICE's `viacore.c`). The counter reads N, N-1, ..., 0, then $FFFF as the flag sets.
     #[test]
     fn timer1_one_shot_flag_sets_n_plus_two_cycles_after_the_write() {
         const N: u16 = 5;
