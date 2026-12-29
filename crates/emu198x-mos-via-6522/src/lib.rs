@@ -210,6 +210,50 @@ impl Via6522 {
         self.tick_every_part();
     }
 
+    /// Advances `ticks` Φ2 ticks, exactly as that many calls to
+    /// [`tick`](Self::tick) would with the same inputs.
+    pub fn run(&mut self, mut ticks: u32) {
+        while ticks != 0 {
+            let quiet = self.quiet_ticks().min(ticks);
+            if quiet == 0 {
+                self.tick();
+                ticks -= 1;
+                continue;
+            }
+            // No running timer reaches zero in `quiet` ticks. A stopped
+            // Timer 2 wraps, so its count is only needed modulo 2^16.
+            if self.t1_running {
+                self.t1_counter -= quiet as u16;
+            }
+            if self.acr & 0x20 == 0 {
+                self.t2_counter = self.t2_counter.wrapping_sub(quiet as u16);
+            }
+            self.refresh_ports();
+            ticks -= quiet;
+        }
+    }
+
+    /// How many of the coming ticks can only count the timers down, if no
+    /// input moves and no register is touched. No output pin, interrupt
+    /// included, changes during them.
+    #[must_use]
+    pub fn quiet_ticks(&self) -> u32 {
+        if !self.only_timers_move() {
+            return 0;
+        }
+        let timer_1 = if self.t1_running {
+            u32::from(self.t1_counter)
+        } else {
+            u32::MAX
+        };
+        let timer_2 = if self.t2_running && self.acr & 0x20 == 0 {
+            u32::from(self.t2_counter)
+        } else {
+            u32::MAX
+        };
+        timer_1.min(timer_2)
+    }
+
     /// One Φ2 tick with nothing assumed about what is moving.
     fn tick_every_part(&mut self) {
         let pb6_falling = self.prev_pb6 && !self.pb6_input_high();
@@ -1544,5 +1588,52 @@ mod tests {
             }
         }
         assert!(quiet > 50_000, "only {quiet} quiet ticks were tried");
+    }
+
+    #[test]
+    fn running_many_ticks_matches_single_ticks() {
+        for seed in 1..=60_u64 {
+            let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut run = Via6522::new();
+            let mut stepped = Via6522::new();
+            for turn in 0..400 {
+                for _ in 0..random.below(3) {
+                    let (value, register) = (random.byte(), random.below(16) as u8);
+                    let action = random.below(10);
+                    for via in [&mut run, &mut stepped] {
+                        match action {
+                            0 => via.set_ca1_level(value & 1 != 0),
+                            1 => via.set_ca2_level(value & 1 != 0),
+                            2 => via.set_cb1_level(value & 1 != 0),
+                            3 => via.pa_in = value,
+                            4 => via.pb_in = value,
+                            5 => {
+                                via.read(register);
+                            }
+                            // Timers short enough to run out within a turn.
+                            6 | 7 => via.write([5, 9][usize::from(value & 1)], value >> 6),
+                            _ => via.write(register, value),
+                        }
+                    }
+                }
+                // Now and then, more ticks than a timer can count.
+                let ticks = match random.below(40) {
+                    0 => 60_000 + random.below(20_000),
+                    _ => random.below(1_500),
+                } as u32;
+                let quiet = stepped.quiet_ticks();
+                let interrupts = (stepped.irq, stepped.ifr);
+                for tick in 0..ticks {
+                    stepped.tick();
+                    assert!(tick >= quiet || interrupts == (stepped.irq, stepped.ifr));
+                }
+                run.run(ticks);
+                assert_eq!(
+                    format!("{run:?}"),
+                    format!("{stepped:?}"),
+                    "seed {seed}, turn {turn}, {ticks} ticks"
+                );
+            }
+        }
     }
 }
