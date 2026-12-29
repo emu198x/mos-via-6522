@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3](https://github.com/emu198x/mos-via-6522/compare/emu198x-mos-via-6522-v0.1.2...emu198x-mos-via-6522-v0.1.3) - 2026-12-29
+
+### Performance
+
+- run the 6522 through many ticks at once
+
 ## [0.1.2](https://github.com/emu198x/mos-via-6522/compare/emu198x-mos-via-6522-v0.1.1...emu198x-mos-via-6522-v0.1.2) - 2026-12-29
 
 ### Performance
