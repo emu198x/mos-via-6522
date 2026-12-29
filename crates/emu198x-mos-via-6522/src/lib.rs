@@ -197,6 +197,21 @@ impl Via6522 {
     }
 
     pub fn tick(&mut self) {
+        if self.only_timers_move() {
+            if self.t1_running {
+                self.t1_counter -= 1;
+            }
+            if self.acr & 0x20 == 0 {
+                self.t2_counter = self.t2_counter.wrapping_sub(1);
+            }
+            self.refresh_ports();
+            return;
+        }
+        self.tick_every_part();
+    }
+
+    /// One Φ2 tick with nothing assumed about what is moving.
+    fn tick_every_part(&mut self) {
         let pb6_falling = self.prev_pb6 && !self.pb6_input_high();
         self.poll_lines();
 
@@ -243,6 +258,23 @@ impl Via6522 {
         self.tick_shift_register();
 
         self.update_pins();
+    }
+
+    /// Whether the coming tick can do no more than count the timers down: no
+    /// control line has moved, no pulse is ending, the shift register is off
+    /// and neither timer is loading or running out.
+    fn only_timers_move(&self) -> bool {
+        self.ca1 == self.prev_ca1
+            && self.ca2 == self.prev_ca2
+            && self.cb1 == self.prev_cb1
+            && self.cb2 == self.prev_cb2
+            && self.pb6_input_high() == self.prev_pb6
+            && !self.ca2_pulse_low
+            && !self.cb2_pulse_low
+            && self.acr & 0x1C == 0
+            && !(self.t1_running && (self.t1_reload_pending || self.t1_counter == 0))
+            && !self.t2_load_pending
+            && !(self.t2_running && self.t2_counter == 0)
     }
 
     /// Drive one Φ2 tick of the shift register. T2-rate modes count
@@ -389,6 +421,17 @@ impl Via6522 {
     /// This models board wiring that can present a CA1 edge between full VIA
     /// `phi2` ticks, such as the IEC ATN transition on the 1541 serial VIA.
     pub fn set_ca1_level(&mut self, level_high: bool) {
+        self.ca1 = level_high;
+        if self.prev_ca1 == level_high {
+            // Every other output already follows the registers and flags.
+            self.refresh_ports();
+            return;
+        }
+        self.apply_ca1_level(level_high);
+    }
+
+    /// Follow CA1 through its edge logic to the pins.
+    fn apply_ca1_level(&mut self, level_high: bool) {
         self.ca1 = level_high;
         if self.edge_matches(self.prev_ca1, self.ca1, self.ca1_active_high()) {
             self.raise_interrupt(IRQ_CA1);
@@ -621,11 +664,14 @@ impl Via6522 {
         self.prev_pb6 = self.pb6_input_high();
     }
 
+    /// Follow the port inputs, which the board may set without a call.
+    fn refresh_ports(&mut self) {
+        self.pa = self.read_port_a_data();
+        self.pb = self.read_port_b_data();
+    }
+
     fn update_pins(&mut self) {
-        let port_a = self.read_port_a_data();
-        let port_b = self.read_port_b_data();
-        self.pa = port_a;
-        self.pb = port_b;
+        self.refresh_ports();
 
         self.ca2_drive = self.ca2_is_output();
         self.ca2_out = if !self.ca2_drive {
@@ -1428,5 +1474,75 @@ mod tests {
         }
         assert_eq!(via.shift_register, 0b1010_1010);
         assert_ne!(via.ifr & IRQ_SR, 0);
+    }
+
+    /// A small xorshift generator, so a failure repeats.
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 >> 16
+        }
+
+        fn below(&mut self, limit: u64) -> u64 {
+            self.next() % limit
+        }
+
+        fn byte(&mut self) -> u8 {
+            self.next() as u8
+        }
+    }
+
+    #[test]
+    fn quiet_ticks_match_full_ticks() {
+        let mut quiet = 0_u32;
+        for seed in 1..=60_u64 {
+            let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut quick = Via6522::new();
+            let mut full = Via6522::new();
+            // How often the chip is disturbed, from nearly always to rarely.
+            let gap = [2, 8, 40, 200][(seed % 4) as usize];
+            for step in 0..4_000 {
+                if random.below(gap) == 0 {
+                    let (value, register) = (random.byte(), random.below(16) as u8);
+                    let level = value & 1 != 0;
+                    let action = random.below(9);
+                    for via in [&mut quick, &mut full] {
+                        match action {
+                            0 => via.ca1 = level,
+                            1 => via.ca2 = level,
+                            2 => via.cb1 = level,
+                            3 => via.cb2 = level,
+                            4 => via.pa_in = value,
+                            5 => via.pb_in = value,
+                            6 => {
+                                via.read(register);
+                            }
+                            // Short timers, so they run out while watched.
+                            7 if matches!(register, 5 | 7 | 9) => via.write(register, value & 1),
+                            _ => via.write(register, value),
+                        }
+                    }
+                    // Often straight after an input moved, before a tick.
+                    if action <= 5 {
+                        quick.set_ca1_level(level);
+                        full.apply_ca1_level(level);
+                        assert_eq!(format!("{quick:?}"), format!("{full:?}"));
+                    }
+                }
+                quiet += u32::from(quick.only_timers_move());
+                quick.tick();
+                full.tick_every_part();
+                assert_eq!(
+                    format!("{quick:?}"),
+                    format!("{full:?}"),
+                    "seed {seed}, step {step}"
+                );
+            }
+        }
+        assert!(quiet > 50_000, "only {quiet} quiet ticks were tried");
     }
 }
